@@ -98,7 +98,7 @@ func TestHelpListsEveryFlag(t *testing.T) {
 		},
 		"client": {
 			"--fingerprint", "--auth", "--keepalive", "--max-retry-count",
-			"--min-retry-interval", "--max-retry-interval", "--proxy",
+			"--min-retry-interval", "--max-retry-interval", "--proxy", "--transport",
 			"--tls-skip-verify", "--tls-ca", "--tls-cert", "--tls-key",
 			"--verbose", "--header", "--hostname", "--sni", "--pid",
 		},

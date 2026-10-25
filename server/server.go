@@ -44,6 +44,7 @@ type Server struct {
 	sessCount    int32
 	sshConfig    *ssh.ServerConfig
 	users        *settings.UserIndex
+	sseManager   *cnet.SSEServerManager
 }
 
 var upgrader = websocket.Upgrader{
@@ -58,6 +59,7 @@ func NewServer(c *Config) (*Server, error) {
 		config:     c,
 		httpServer: cnet.NewHTTPServer(),
 		Logger:     cio.NewLogger("server"),
+		sseManager: cnet.NewSSEServerManager(),
 	}
 	server.Info = true
 	server.users = settings.NewUserIndex(server.Logger)

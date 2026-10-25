@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -85,28 +87,11 @@ func (c *Client) connectionOnce(ctx context.Context) (connected bool, err error)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	//prepare dialer
-	d := websocket.Dialer{
-		HandshakeTimeout: settings.EnvDuration("WS_TIMEOUT", 45*time.Second),
-		Subprotocols:     []string{chshare.ProtocolVersion},
-		TLSClientConfig:  c.tlsConfig,
-		ReadBufferSize:   settings.EnvInt("WS_BUFF_SIZE", 0),
-		WriteBufferSize:  settings.EnvInt("WS_BUFF_SIZE", 0),
-		NetDialContext:   c.config.DialContext,
-	}
-	//optional proxy
-	if p := c.proxyURL; p != nil {
-		if err := c.setProxy(p, &d); err != nil {
-			return false, err
-		}
-	}
-	wsConn, _, err := d.DialContext(ctx, c.server, c.config.Headers)
+	conn, transportUsed, err := c.dialTransport(ctx)
 	if err != nil {
 		return false, err
 	}
-	conn := cnet.NewWebSocketConn(wsConn)
-	// perform SSH handshake on net.Conn
-	c.Debugf("Handshaking...")
+	c.Debugf("Handshaking (%s)...", transportUsed)
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, "", c.sshConfig)
 	if err != nil {
 		e := err.Error()
@@ -141,4 +126,86 @@ func (c *Client) connectionOnce(ctx context.Context) (connected bool, err error)
 	c.Infof("Disconnected")
 	connected = time.Since(t0) > 5*time.Second
 	return connected, err
+}
+
+func (c *Client) dialTransport(ctx context.Context) (net.Conn, string, error) {
+	mode := strings.ToLower(strings.TrimSpace(c.config.Transport))
+	if mode == "" {
+		mode = "auto"
+	}
+	switch mode {
+	case "ws", "websocket":
+		conn, err := c.dialWS(ctx)
+		return conn, "websocket", err
+	case "sse":
+		conn, err := c.dialSSE(ctx)
+		return conn, "sse", err
+	case "auto":
+		conn, wsErr := c.dialWS(ctx)
+		if wsErr == nil {
+			return conn, "websocket", nil
+		}
+		c.Infof("WebSocket failed (%v), falling back to SSE stream...", wsErr)
+		sseConn, sseErr := c.dialSSE(ctx)
+		if sseErr == nil {
+			return sseConn, "sse", nil
+		}
+		return nil, "", fmt.Errorf("websocket: %v; sse: %w", wsErr, sseErr)
+	default:
+		return nil, "", fmt.Errorf("unsupported transport mode '%s' (expected auto, ws, or sse)", mode)
+	}
+}
+
+func (c *Client) dialWS(ctx context.Context) (net.Conn, error) {
+	d := websocket.Dialer{
+		HandshakeTimeout: settings.EnvDuration("WS_TIMEOUT", 45*time.Second),
+		Subprotocols:     []string{chshare.ProtocolVersion},
+		TLSClientConfig:  c.tlsConfig,
+		ReadBufferSize:   settings.EnvInt("WS_BUFF_SIZE", 0),
+		WriteBufferSize:  settings.EnvInt("WS_BUFF_SIZE", 0),
+		NetDialContext:   c.config.DialContext,
+	}
+	if p := c.proxyURL; p != nil {
+		if err := c.setProxy(p, &d); err != nil {
+			return nil, err
+		}
+	}
+	wsConn, _, err := d.DialContext(ctx, c.server, c.config.Headers)
+	if err != nil {
+		return nil, err
+	}
+	return cnet.NewWebSocketConn(wsConn), nil
+}
+
+func (c *Client) dialSSE(ctx context.Context) (net.Conn, error) {
+	d := websocket.Dialer{
+		TLSClientConfig: c.tlsConfig,
+		NetDialContext:  c.config.DialContext,
+	}
+	if p := c.proxyURL; p != nil {
+		if err := c.setProxy(p, &d); err != nil {
+			return nil, err
+		}
+	}
+	tr := &http.Transport{
+		TLSClientConfig: d.TLSClientConfig,
+		Proxy:           d.Proxy,
+		DialContext:     d.NetDialContext,
+	}
+	if d.NetDial != nil && d.NetDialContext == nil {
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return d.NetDial(network, addr)
+		}
+	}
+	if tr.Proxy == nil {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	hc := &http.Client{
+		Transport: tr,
+	}
+	hdrs := http.Header{}
+	if c.config.Headers != nil {
+		hdrs = c.config.Headers.Clone()
+	}
+	return cnet.DialSSE(ctx, c.server, hdrs, hc)
 }

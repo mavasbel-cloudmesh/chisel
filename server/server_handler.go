@@ -2,6 +2,7 @@ package chserver
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -15,7 +16,7 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// handleClientHandler is the main http websocket handler for the chisel server
+// handleClientHandler is the main http websocket and SSE handler for the chisel server
 func (s *Server) handleClientHandler(w http.ResponseWriter, r *http.Request) {
 	//websockets upgrade AND has chisel prefix
 	upgrade := strings.ToLower(r.Header.Get("Upgrade"))
@@ -28,6 +29,17 @@ func (s *Server) handleClientHandler(w http.ResponseWriter, r *http.Request) {
 		//print into server logs and silently fall-through
 		s.Infof("ignored client connection using protocol '%s', expected '%s'",
 			protocol, chshare.ProtocolVersion)
+	}
+	// SSE fallback transport (GET stream and POST push)
+	switch r.Header.Get(cnet.SSEHeaderProtocol) {
+	case "stream":
+		s.sseManager.ServeStream(w, r, func(conn net.Conn) {
+			s.handleConn(conn, r)
+		})
+		return
+	case "push":
+		s.sseManager.ServePush(w, r)
+		return
 	}
 	//proxy target was provided
 	if s.reverseProxy != nil {
@@ -50,14 +62,19 @@ func (s *Server) handleClientHandler(w http.ResponseWriter, r *http.Request) {
 
 // handleWebsocket is responsible for handling the websocket connection
 func (s *Server) handleWebsocket(w http.ResponseWriter, req *http.Request) {
-	id := atomic.AddInt32(&s.sessCount, 1)
-	l := s.Fork("session#%d", id)
 	wsConn, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {
-		l.Debugf("Failed to upgrade (%s)", err)
+		s.Debugf("Failed to upgrade (%s)", err)
 		return
 	}
 	conn := cnet.NewWebSocketConn(wsConn)
+	s.handleConn(conn, req)
+}
+
+// handleConn runs the chisel SSH and tunnel session over any net.Conn (WebSocket or SSE)
+func (s *Server) handleConn(conn net.Conn, req *http.Request) {
+	id := atomic.AddInt32(&s.sessCount, 1)
+	l := s.Fork("session#%d", id)
 	// perform SSH handshake on net.Conn
 	l.Debugf("Handshaking with %s...", req.RemoteAddr)
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, s.sshConfig)
